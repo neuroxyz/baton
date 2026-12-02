@@ -276,3 +276,198 @@ def test_hook_start_notice_only_for_other_agent(env):
     other = run_cli(env, "hook-start", "--agent", "codex", stdin=json.dumps({"cwd": env["proj"]}))
     ctx = json.loads(other.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "Claude Code" in ctx and ".baton/handoff.md" in ctx
+
+
+# --------------------------------------------------------------------------
+# 0.2.0: secret redaction
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("secret", [
+    "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV",
+    "sk-proj-abcdefghijklmnop1234567890",
+    "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    "github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz",
+    "AKIAIOSFODNN7EXAMPLE",
+    "AIzaSyA-abcdefghijklmnopqrstuvwxyz012345",
+    "xoxb-1234567890-abcdefghij",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+])
+def test_redact_known_token_shapes(secret):
+    out = baton.redact(f"use {secret} here")
+    assert secret not in out and "[REDACTED" in out
+
+
+def test_redact_assignments_headers_urls_and_keys():
+    text = ('export API_KEY=abcd1234efgh and password: "hunter2hunter2" '
+            'curl -H "Authorization: Bearer abcdefghijklmnopqrstuvwx" https://user:s3cretpass@example.com/x\n'
+            '-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----')
+    out = baton.redact(text)
+    for leaked in ("abcd1234efgh", "hunter2hunter2", "abcdefghijklmnopqrstuvwx", "s3cretpass", "MIIabc"):
+        assert leaked not in out
+    assert "example.com/x" in out  # host and path survive
+
+
+def test_redact_leaves_normal_text_alone():
+    text = "Run pytest -q; max_tokens=100; see src/auth.py line 42. The build uses 3 workers."
+    assert baton.redact(text) == text
+
+
+def test_handoff_never_contains_planted_secrets(env):
+    claude_session(env, prompts=("Deploy with key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV and password=hunter2hunter2",))
+    (env["tmp"] / "proj" / "app.py").write_text('SECRET_TOKEN = "zzzzTOPSECRETzzzz"\n')
+    (env["tmp"] / "proj" / ".baton").mkdir()
+    (env["tmp"] / "proj" / ".baton" / "notes.md").write_text("db url postgres://admin:hunter2pass@db/prod")
+    assert run_cli(env, "save", "--from", "claude").returncode == 0
+    d = os.path.join(env["proj"], ".baton")
+    blob = "".join(open(os.path.join(d, n)).read() for n in ("handoff.md", "handoff.json"))
+    for leaked in ("sk-ant-api03-ABCDEFGHIJ", "hunter2hunter2", "zzzzTOPSECRETzzzz", "hunter2pass"):
+        assert leaked not in blob, leaked
+
+
+# --------------------------------------------------------------------------
+# 0.2.0: code excerpt
+# --------------------------------------------------------------------------
+def test_handoff_includes_diff_and_new_file_excerpt(env):
+    proj = env["tmp"] / "proj"
+    subprocess.run(["git", "-C", str(proj), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(proj), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "app"], check=True)
+    (proj / "app.py").write_text("x = 2\n")
+    (proj / "new_mod.py").write_text("def hello():\n    return 'hi'\n")
+    (proj / "blob.bin").write_bytes(b"\x00\x01\x02")
+    claude_session(env)
+    assert run_cli(env, "save", "--from", "claude").returncode == 0
+    md = open(os.path.join(env["proj"], ".baton", "handoff.md")).read()
+    assert "## Code excerpt" in md and "+x = 2" in md
+    assert "new file: new_mod.py" in md and "def hello" in md
+    assert "blob.bin" not in md.split("## Code excerpt")[1]
+
+
+def test_diff_excerpt_is_capped(env):
+    proj = env["tmp"] / "proj"
+    subprocess.run(["git", "-C", str(proj), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(proj), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "app"], check=True)
+    (proj / "app.py").write_text("\n".join(f"line {i}" for i in range(5000)))
+    assert len(baton.diff_excerpt(env["proj"], {"app.py"})) <= baton.MAX_DIFF
+
+
+# --------------------------------------------------------------------------
+# 0.2.0: goal survives a session that only ran /baton:handoff
+# --------------------------------------------------------------------------
+def test_goal_survives_baton_command_only_session(env):
+    first = claude_session(env, sid="aaaa1111-0000")
+    assert run_cli(env, "save", "--from", "claude").returncode == 0
+    second = claude_session(env, prompts=("/baton:handoff",), sid="bbbb2222-0000")
+    os.utime(first, (1, 1))
+    assert run_cli(env, "save", "--from", "claude").returncode == 0
+    h = baton.load_previous(env["proj"])
+    assert h["session_id"] == "bbbb2222-0000"
+    assert h["goal"] == "Add a /health endpoint to app.py"
+    assert h["recent_prompts"] == ["Add a /health endpoint to app.py"]
+
+
+def test_new_unrelated_session_gets_its_own_goal(env):
+    first = claude_session(env, sid="aaaa1111-0000")
+    run_cli(env, "save", "--from", "claude")
+    claude_session(env, prompts=("Totally different task",), sid="cccc3333-0000")
+    os.utime(first, (1, 1))
+    run_cli(env, "save", "--from", "claude")
+    assert baton.load_previous(env["proj"])["goal"] == "Totally different task"
+
+
+# --------------------------------------------------------------------------
+# 0.2.0: resume --to auto / --exec
+# --------------------------------------------------------------------------
+def _fake_agents(tmp_path, names, exit_code=0):
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.txt"
+    for n in names:
+        f = bindir / n
+        f.write_text(f'#!/bin/sh\necho "{n} $@" >> "{log}"\nexit {exit_code}\n')
+        f.chmod(0o755)
+    return bindir, log
+
+
+def test_resume_exec_runs_noninteractive_and_returns_exit_code(env):
+    claude_session(env)
+    run_cli(env, "save")
+    bindir, log = _fake_agents(env["tmp"], ["codex"], exit_code=3)
+    r = run_cli(env, "resume", "--to", "codex", "--exec", extra_env={"PATH": f"{bindir}:{os.environ['PATH']}"})
+    assert r.returncode == 3
+    call = log.read_text()
+    assert call.startswith("codex exec ") and baton.RESUME_MARKER in call
+
+
+def test_resume_auto_skips_the_agent_that_wrote_the_handoff(env):
+    claude_session(env)
+    run_cli(env, "save")
+    bindir, log = _fake_agents(env["tmp"], ["claude", "gemini"])
+    r = run_cli(env, "resume", "--to", "auto", "--exec", extra_env={"PATH": f"{bindir}:{os.environ['PATH']}"})
+    assert r.returncode == 0 and "Gemini CLI" in r.stderr
+    assert log.read_text().startswith("gemini -p ")
+
+
+def test_resume_auto_with_no_other_agent(env):
+    claude_session(env)
+    run_cli(env, "save")
+    onlygit = env["tmp"] / "onlygit"
+    onlygit.mkdir()
+    os.symlink(subprocess.check_output(["which", "git"], text=True).strip(), onlygit / "git")
+    r = run_cli(env, "resume", "--to", "auto", extra_env={"PATH": str(onlygit)})
+    assert r.returncode == 1 and "no other agent" in r.stderr
+
+
+# --------------------------------------------------------------------------
+# 0.2.0: doctor
+# --------------------------------------------------------------------------
+def test_doctor_reports_healthy_setup(env):
+    claude_session(env)
+    codex = env["homes"]["codex"]
+    os.makedirs(codex, exist_ok=True)
+    (codex / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "baton hook --agent codex"}]}]}}))
+    run_cli(env, "save")
+    r = run_cli(env, "doctor")
+    assert r.returncode == 0, r.stdout
+    assert "session log readable" in r.stdout and "handoff from Claude Code" in r.stdout
+    assert "trust Baton's three hooks" in r.stdout
+    assert "no handoff saved yet" not in r.stdout
+
+
+def test_doctor_flags_unreadable_session_log(env):
+    d = os.path.join(env["homes"]["claude"], "projects", baton.re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(env["proj"])))
+    _write_jsonl(os.path.join(d, "x.jsonl"), [{"type": "something-new", "payload": 1}])
+    r = run_cli(env, "doctor")
+    assert r.returncode == 1 and "format may have changed" in r.stdout
+
+
+def test_doctor_on_empty_project_does_not_crash(env):
+    r = run_cli(env, "doctor")
+    assert r.returncode == 0 and "no handoff saved yet" in r.stdout
+
+
+# --------------------------------------------------------------------------
+# 0.2.0: compatibility + packaging
+# --------------------------------------------------------------------------
+def test_old_handoff_json_without_new_fields_still_works(env):
+    claude_session(env)
+    run_cli(env, "save")
+    path = os.path.join(env["proj"], ".baton", "handoff.json")
+    h = json.load(open(path))
+    h.pop("diff_excerpt")
+    h["version"] = "0.1.0"
+    json.dump(h, open(path, "w"))
+    assert "## Code excerpt" not in baton.render_markdown(h)
+    assert run_cli(env, "status").returncode == 0
+    assert run_cli(env, "resume").returncode == 0
+
+
+def test_claude_hooks_cover_usage_limit_failures():
+    root = os.path.join(HERE, "..")
+    hooks = json.load(open(os.path.join(root, "plugins", "baton", "hooks", "hooks.json")))["hooks"]
+    assert "StopFailure" in hooks and "hook --agent claude" in hooks["StopFailure"][0]["hooks"][0]["command"]
+
+
+def test_versions_are_in_sync():
+    root = os.path.join(HERE, "..")
+    plugin = json.load(open(os.path.join(root, "plugins", "baton", ".claude-plugin", "plugin.json")))["version"]
+    gem = json.load(open(os.path.join(root, "gemini-extension.json")))["version"]
+    assert plugin == gem == baton.VERSION

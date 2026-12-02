@@ -25,13 +25,14 @@ baton resume --to codex      (or --to gemini, --to claude)
 
 | Section | Source |
 |---|---|
-| Goal | First request of the session (inherited when the session was started from a handoff) |
+| Goal | First request of the session. Kept from the earlier handoff when the session was started from one, or when it only ran Baton commands such as `/baton:handoff` |
 | Notes from the previous agent | `.baton/notes.md`, if the agent wrote it |
 | Where it stopped | The agent's last message |
 | Recent requests | Your last 5 prompts |
 | Files changed | Edit/Write/apply_patch/write_file calls in the session |
 | Commands run | Shell commands, each marked ok / FAILED |
 | Git state | Branch, HEAD, `git status`, `git diff --stat` |
+| Code excerpt | A truncated `git diff HEAD` plus the first lines of a few new files, so the next agent sees the actual changes |
 | Earlier handoff | Summary of the previous agent in the chain |
 
 Old handoffs are kept in `.baton/history/`. Baton adds `.baton/` to `.git/info/exclude`, so it never gets committed, and it doesn't touch your `.gitignore`.
@@ -70,7 +71,12 @@ baton save                   # rebuild it now from the most recent session (any 
 baton save --from claude     # …from a specific agent's latest session
 baton resume                 # print the handoff and the prompt to start with
 baton resume --to codex      # launch Codex on it   (also: --to gemini, --to claude)
+baton resume --to auto       # pick the first other agent found on your PATH (codex, gemini, claude)
+baton resume --to codex --exec   # run it non-interactively and exit with its status (scripts, CI)
+baton doctor                 # check hooks, agent CLIs and whether each session log can be read
 ```
+
+**When you hit a usage limit:** the handoff is already saved after every finished turn. In Claude Code Baton also saves when a turn ends in an API error such as a rate limit (the `StopFailure` hook). Run `baton resume --to auto` to continue in another agent. An agent that is out of quota can't write notes, so run `/baton:handoff` earlier if you can see the limit coming.
 
 In the agents:
 
@@ -92,13 +98,15 @@ Hooks pass Baton the exact transcript path. `baton save` from your terminal find
 
 ## Privacy
 
-Everything stays on your machine. The handoff contains snippets of your prompts, the agent's last message and command lines. Long text is truncated, but secrets you typed into a prompt could appear. `.baton/` is excluded from git by default.
+Everything stays on your machine. The handoff contains snippets of your prompts, the agent's last message, command lines and a code excerpt. Long text is truncated, and Baton redacts common secrets before writing: API keys and tokens (OpenAI/Anthropic, GitHub, AWS, Google, Slack), JWTs, `Bearer` headers, passwords and `KEY=value` style assignments, credentials in URLs and private key blocks. Redaction is pattern based, so it can miss an unusual secret; check `.baton/handoff.md` before sharing it. `.baton/` is excluded from git by default.
 
 ## Limits
 
 - Session log formats are internal to each CLI and can change between versions. If a parser breaks, `baton save` says it found nothing rather than writing garbage.
 - Without notes, "next steps" is inferred by the next agent from the last message and the diff. Notes make handoffs much better.
 - Subagent/sidechain traffic is ignored.
+- The next agent starts a fresh session with the handoff, not your full chat history.
+- Codex only runs hooks you have trusted: open `codex`, type `/hooks` and trust Baton's three hooks, otherwise Codex sessions won't save automatically. `baton doctor` reminds you.
 
 ## Tests
 

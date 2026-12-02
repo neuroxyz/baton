@@ -6,8 +6,9 @@ current project, combines it with git state and your notes, and writes
 .baton/handoff.md. Any other agent can then pick the work up from that file.
 
     baton save   [--from auto|claude|codex|gemini] [--transcript PATH]
-    baton resume [--to claude|codex|gemini|print]
+    baton resume [--to claude|codex|gemini|auto|print] [--exec]
     baton status
+    baton doctor
     baton hook        --agent NAME   (used by agent hooks; reads hook JSON on stdin)
     baton hook-start  --agent NAME   (SessionStart hook: tells the agent a handoff exists)
 
@@ -26,16 +27,20 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 AGENTS = ("claude", "codex", "gemini")
 RESUME_MARKER = "[baton-resume]"
 BATON_DIR = ".baton"
+BATON_COMMAND = re.compile(r"^\s*/?baton(?:[:\s]|$)", re.I)
 
 MAX_GOAL = 1500
 MAX_PROMPT = 400
 MAX_LAST_MSG = 2500
 MAX_COMMANDS = 15
 MAX_FAILURES = 6
+MAX_DIFF = 6000
+MAX_UNTRACKED_FILES = 3
+MAX_UNTRACKED_LINES = 30
 
 
 # ==========================================================================
@@ -105,6 +110,48 @@ def _clean_prompt(text):
     if m:  # a slash command: keep "/name args"
         text = f"{m.group(1).strip()} {m.group(2).strip()}".strip()
     return text
+
+
+# ==========================================================================
+# Secret redaction (handoffs are plain files inside the project folder)
+# ==========================================================================
+_SECRET_KEYS = (r"password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|"
+                r"private[_-]?key|client[_-]?secret|credential")
+SECRET_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
+     "[REDACTED PRIVATE KEY]"),
+    (re.compile(r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[REDACTED JWT]"),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{16,}", re.I), r"\1 [REDACTED]"),
+    (re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)(\b[A-Za-z0-9_.\-]*(?:" + _SECRET_KEYS + r")[A-Za-z0-9_.\-]*)(\s*[=:]\s*)(['\"]?)([^\s'\"&;,]{6,})"),
+     r"\1\2\3[REDACTED]"),
+]
+_NO_REDACT_KEYS = {"transcript", "project", "session_id", "saved_at", "version", "agent"}
+
+
+def redact(text):
+    if not isinstance(text, str):
+        return text
+    for pat, repl in SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+
+def redact_obj(obj, key=None):
+    if key in _NO_REDACT_KEYS:
+        return obj
+    if isinstance(obj, str):
+        return redact(obj)
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: redact_obj(v, k) for k, v in obj.items()}
+    return obj
 
 
 # ==========================================================================
@@ -478,6 +525,37 @@ def _rel(path, project):
         return path
 
 
+def diff_excerpt(project, edits):
+    """A truncated diff against HEAD plus the head of a few new (untracked) files."""
+    if not git(project, "rev-parse", "--git-dir"):
+        return ""
+    parts, used = [], 0
+    diff = git(project, "diff", "HEAD", "--no-color", "--unified=2")
+    if diff:
+        parts.append(diff[:MAX_DIFF])
+        used = len(parts[0])
+    untracked = [f for f in git(project, "ls-files", "--others", "--exclude-standard").splitlines()
+                 if f and not f.startswith((BATON_DIR + "/", ".claude/"))]
+    wanted = [f for f in untracked if f in edits] or untracked
+    for f in wanted[:MAX_UNTRACKED_FILES]:
+        if used >= MAX_DIFF:
+            break
+        try:
+            with open(os.path.join(project, f), "rb") as fh:
+                raw = fh.read(8000)
+            if b"\0" in raw:
+                continue
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        chunk = f"--- new file: {f}\n" + "\n".join(lines[:MAX_UNTRACKED_LINES])
+        if len(lines) > MAX_UNTRACKED_LINES:
+            chunk += "\n… (truncated)"
+        parts.append(chunk[: MAX_DIFF - used])
+        used += len(parts[-1])
+    return "\n\n".join(parts)
+
+
 def load_previous(project):
     try:
         with open(os.path.join(project, BATON_DIR, "handoff.json"), encoding="utf-8") as fh:
@@ -489,11 +567,15 @@ def load_previous(project):
 def build_handoff(session, project, previous=None):
     prompts = session["prompts"]
     resumed = bool(prompts) and prompts[0].startswith(RESUME_MARKER)
-    real_prompts = [p for p in prompts if not p.startswith(RESUME_MARKER)]
+    real_prompts = [p for p in prompts if not p.startswith(RESUME_MARKER) and not BATON_COMMAND.match(p)]
 
-    # Goal: inherited when this session was itself started from a handoff.
-    if resumed and previous and previous.get("goal"):
+    # Goal: inherited when this session was itself started from a handoff, or when it
+    # holds no real request of its own (for example a session that only ran /baton:handoff).
+    inherit = bool(previous and previous.get("goal")) and (resumed or not real_prompts)
+    if inherit:
         goal = previous["goal"]
+        if not real_prompts:
+            real_prompts = list(previous.get("recent_prompts") or [])
     else:
         goal = _short(real_prompts[0], MAX_GOAL) if real_prompts else ""
 
@@ -525,7 +607,7 @@ def build_handoff(session, project, previous=None):
         except OSError:
             pass
 
-    return {
+    h = {
         "version": VERSION,
         "agent": session["agent"],
         "session_id": session.get("session_id"),
@@ -540,9 +622,11 @@ def build_handoff(session, project, previous=None):
         "commands": [{"command": _short(a["command"], 160), "ok": a.get("ok")} for a in cmds[-MAX_COMMANDS:]],
         "failures": [_short(a["command"], 160) for a in failures[-MAX_FAILURES:]],
         "git": git_state(project),
+        "diff_excerpt": diff_excerpt(project, set(edits)),
         "notes": notes,
         "previous": prev_summary,
     }
+    return redact_obj(h)
 
 
 AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex CLI", "gemini": "Gemini CLI"}
@@ -603,6 +687,13 @@ def render_markdown(h):
             L.append("```")
             L.append(g["diffstat"])
             L.append("```")
+        L.append("")
+    if h.get("diff_excerpt"):
+        fence = "````" if "```" in h["diff_excerpt"] else "```"
+        L.append("## Code excerpt (diff against HEAD, truncated)")
+        L.append(fence + "diff")
+        L.append(h["diff_excerpt"])
+        L.append(fence)
         L.append("")
     p = h.get("previous")
     if p:
@@ -677,20 +768,47 @@ LAUNCH = {
 }
 
 
-def resume(project, to="print"):
+LAUNCH_EXEC = {  # non-interactive: run the agent to completion and return
+    "claude": lambda p: ["claude", "-p", p],
+    "codex": lambda p: ["codex", "exec", p],
+    "gemini": lambda p: ["gemini", "-p", p],
+}
+
+
+def pick_agent(h):
+    """First installed agent that isn't the one that wrote the handoff."""
+    for a in ("codex", "gemini", "claude"):
+        if a != h.get("agent") and shutil.which(a):
+            return a
+    return None
+
+
+def resume(project, to="print", run_exec=False):
     h = load_previous(project)
     if not h:
         print("baton: no handoff in this project. Run `baton save` first.", file=sys.stderr)
         return 1
     prompt = resume_prompt(h)
+    if to == "auto":
+        to = pick_agent(h)
+        if not to:
+            print("baton: no other agent CLI (codex, gemini, claude) found on your PATH.", file=sys.stderr)
+            return 1
+        print(f"baton: continuing in {AGENT_NAMES[to]}", file=sys.stderr)
     if to == "print":
         print(open(os.path.join(project, BATON_DIR, "handoff.md"), encoding="utf-8").read())
         print("---\nPrompt to start the next agent with:\n" + prompt)
         return 0
-    cmd = LAUNCH[to](prompt)
+    cmd = (LAUNCH_EXEC if run_exec else LAUNCH)[to](prompt)
     if not shutil.which(cmd[0]):
         print(f"baton: `{cmd[0]}` isn't on your PATH. Start it yourself with this prompt:\n\n{prompt}", file=sys.stderr)
         return 1
+    if run_exec:
+        try:
+            return subprocess.run(cmd, cwd=project).returncode
+        except OSError as exc:
+            print(f"baton: couldn't start {cmd[0]}: {exc}", file=sys.stderr)
+            return 1
     os.chdir(project)
     os.execvp(cmd[0], cmd)  # replaces this process with the agent
 
@@ -708,6 +826,101 @@ def status(project):
     notes = os.path.join(project, BATON_DIR, "notes.md")
     print("Notes: " + ("yes" if os.path.exists(notes) else "none (ask the agent to run its baton handoff command)"))
     return 0
+
+
+# ==========================================================================
+# Doctor
+# ==========================================================================
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _claude_plugin_installed(project):
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    files = [os.path.join(cfg, "settings.json"), os.path.join(cfg, "plugins", "installed_plugins.json"),
+             os.path.join(project, ".claude", "settings.json"), os.path.join(project, ".claude", "settings.local.json")]
+    return any("baton@" in _read_text(f) for f in files)
+
+
+def doctor(project):
+    problems = 0
+
+    def good(msg):
+        print(f"  ✓ {msg}")
+
+    def warn(msg):
+        print(f"  ! {msg}")
+
+    def bad(msg):
+        nonlocal problems
+        problems += 1
+        print(f"  ✗ {msg}")
+
+    print(f"baton {VERSION} doctor · project {project}")
+    if sys.version_info >= (3, 8):
+        good(f"python {sys.version.split()[0]}")
+    else:
+        bad("python 3.8+ is required")
+    good("`baton` is on your PATH") if shutil.which("baton") else warn(
+        "`baton` isn't on your PATH (run ./install.sh); the agents' hooks call it by path or by name")
+    if git(project, "rev-parse", "--git-dir"):
+        good("project is a git repository")
+        gd = git(project, "rev-parse", "--absolute-git-dir")
+        if re.search(r"^/?\.baton/?$", _read_text(os.path.join(gd, "info", "exclude")), re.M):
+            good(".baton/ is excluded from git")
+        else:
+            warn(".baton/ isn't in .git/info/exclude yet (it is added on the first save)")
+    else:
+        warn("not a git repository: handoffs won't include git state or a diff")
+
+    home = os.path.expanduser("~")
+    hooks = {
+        "claude": (_claude_plugin_installed(project),
+                   "install: /plugin marketplace add neuroxyz/baton, then /plugin install baton@baton-marketplace"),
+        "codex": ("baton hook --agent codex" in _read_text(os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "hooks.json")),
+                  "install: run ./install.sh from the baton repo"),
+        "gemini": (os.path.isdir(os.path.join(os.environ.get("GEMINI_CLI_HOME") or home, ".gemini", "extensions", "baton")),
+                   "install: gemini extensions install https://github.com/neuroxyz/baton"),
+    }
+    for a in AGENTS:
+        print(f"{AGENT_NAMES[a]}:")
+        good(f"`{a}` found on PATH") if shutil.which(a) else warn(f"`{a}` isn't on your PATH")
+        installed, how = hooks[a]
+        good("baton hooks installed") if installed else warn(f"baton hooks not detected ({how})")
+        try:
+            path = FINDERS[a](project)
+        except Exception:
+            path = None
+        if not path:
+            warn("no session log for this project yet")
+        else:
+            try:
+                sess = PARSERS[a](path)
+                if sess["prompts"] or sess["actions"]:
+                    good(f"session log readable ({len(sess['prompts'])} prompts, {len(sess['actions'])} actions)")
+                else:
+                    bad(f"session log found but nothing could be read from it ({path}); its format may have changed")
+            except Exception as exc:
+                bad(f"couldn't parse the session log: {exc}")
+    if hooks["codex"][0]:
+        warn("Codex only runs new hooks after you trust them: open `codex`, type /hooks and trust Baton's three hooks")
+
+    print("Handoff:")
+    h = load_previous(project)
+    if not h:
+        warn("no handoff saved yet (it is written after each agent turn, or run `baton save`)")
+    else:
+        good(f"handoff from {AGENT_NAMES.get(h['agent'], h['agent'])}, saved {h['saved_at']}")
+        if os.path.exists(os.path.join(project, BATON_DIR, "notes.md")):
+            good("agent notes present")
+        else:
+            warn("no agent notes yet (run /baton:handoff in the agent for the best handoff)")
+    print("Everything looks fine." if not problems else f"{problems} problem(s) found.")
+    return 1 if problems else 0
 
 
 # ==========================================================================
@@ -772,8 +985,14 @@ def main(argv=None):
     s.add_argument("--project", help="project folder (default: git root of the current folder)")
 
     r = sub.add_parser("resume", help="start another agent on the saved handoff")
-    r.add_argument("--to", choices=("print",) + AGENTS, default="print")
+    r.add_argument("--to", choices=("print", "auto") + AGENTS, default="print",
+                   help="agent to start; auto picks the first other agent found on PATH")
+    r.add_argument("--exec", dest="run_exec", action="store_true",
+                   help="run the agent non-interactively (codex exec / claude -p / gemini -p) and exit when it finishes")
     r.add_argument("--project")
+
+    dr = sub.add_parser("doctor", help="check hooks, agent CLIs and session logs for this project")
+    dr.add_argument("--project")
 
     st = sub.add_parser("status", help="show the current handoff")
     st.add_argument("--project")
@@ -793,7 +1012,9 @@ def main(argv=None):
     if args.cmd == "save":
         return 0 if save(project, args.agent, args.transcript) else 1
     if args.cmd == "resume":
-        return resume(project, args.to)
+        return resume(project, args.to, args.run_exec)
+    if args.cmd == "doctor":
+        return doctor(project)
     if args.cmd == "status":
         return status(project)
     ap.print_help()

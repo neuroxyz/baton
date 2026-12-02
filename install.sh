@@ -51,7 +51,11 @@ for event, groups in new.items():
 json.dump(cur, open(target, "w"), indent=2)
 print(f"✓ Codex hooks: {added} added to {target}" if added else f"✓ Codex hooks already present in {target}")
 PY
-echo "  Codex asks you to trust new hooks: open /hooks in Codex once to review and trust them."
+echo
+echo "  ! ACTION NEEDED for Codex: it ignores new hooks until you trust them."
+echo "    Open \`codex\`, type /hooks, and trust the three Baton hooks. Until then Codex sessions are not saved automatically."
+echo
+echo "Check your setup any time with:  baton doctor"
 echo
 echo "Next:"
 echo "  Claude Code:  /plugin marketplace add neuroxyz/baton  then  /plugin install baton@baton-marketplace"
