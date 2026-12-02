@@ -1,0 +1,8 @@
+{
+  "hooks": {
+    "AfterAgent": [{ "hooks": [{ "name": "baton-save", "type": "command", "command": "python3 \"${extensionPath}/plugins/baton/scripts/baton.py\" hook --agent gemini", "timeout": 30000 }] }],
+    "PreCompress": [{ "hooks": [{ "name": "baton-save-precompress", "type": "command", "command": "python3 \"${extensionPath}/plugins/baton/scripts/baton.py\" hook --agent gemini", "timeout": 30000 }] }],
+    "SessionEnd": [{ "hooks": [{ "name": "baton-save-end", "type": "command", "command": "python3 \"${extensionPath}/plugins/baton/scripts/baton.py\" hook --agent gemini", "timeout": 30000 }] }],
+    "SessionStart": [{ "hooks": [{ "name": "baton-notice", "type": "command", "command": "python3 \"${extensionPath}/plugins/baton/scripts/baton.py\" hook-start --agent gemini", "timeout": 15000 }] }]
+  }
+}

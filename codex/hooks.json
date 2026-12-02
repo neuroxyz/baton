@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "baton hook --agent codex", "timeout": 30 }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "baton hook --agent codex", "timeout": 30 }] }],
+    "SessionStart": [{ "matcher": "startup", "hooks": [{ "type": "command", "command": "baton hook-start --agent codex", "timeout": 15 }] }]
+  }
+}

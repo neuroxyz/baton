@@ -1,0 +1,9 @@
+{
+  "description": "Baton: save a cross-agent handoff after every turn and before compaction; mention an existing handoff at session start",
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/baton.py\" hook --agent claude", "timeout": 30 }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/baton.py\" hook --agent claude", "timeout": 30 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/baton.py\" hook --agent claude", "timeout": 30 }] }],
+    "SessionStart": [{ "matcher": "startup", "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/baton.py\" hook-start --agent claude", "timeout": 15 }] }]
+  }
+}

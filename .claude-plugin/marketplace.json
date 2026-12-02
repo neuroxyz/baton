@@ -1,0 +1,8 @@
+{
+  "name": "baton-marketplace",
+  "description": "Baton: hand coding sessions between Claude Code, Codex CLI and Gemini CLI.",
+  "owner": { "name": "Shihab" },
+  "plugins": [
+    { "name": "baton", "source": "./plugins/baton", "description": "Auto-saves a cross-agent handoff so you can continue in Codex or Gemini CLI when you hit a limit." }
+  ]
+}
