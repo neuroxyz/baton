@@ -1,5 +1,5 @@
 {
   "name": "baton",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "Hand a coding session between Gemini CLI, Claude Code and Codex CLI via .baton/handoff.md"
 }

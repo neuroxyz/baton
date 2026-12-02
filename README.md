@@ -73,6 +73,7 @@ baton resume                 # print the handoff and the prompt to start with
 baton resume --to codex      # launch Codex on it   (also: --to gemini, --to claude)
 baton resume --to auto       # pick the first other agent found on your PATH (codex, gemini, claude)
 baton resume --to codex --exec   # run it non-interactively and exit with its status (scripts, CI)
+baton resume --to codex --exec --timeout 600   # stop a stuck agent after 600s (default 1800, 0 = no limit; exit code 124)
 baton doctor                 # check hooks, agent CLIs and whether each session log can be read
 ```
 

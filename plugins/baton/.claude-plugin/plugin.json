@@ -1,6 +1,6 @@
 {
   "name": "baton",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "Hand a coding session between Claude Code, Codex CLI and Gemini CLI. Auto-saves a handoff file every turn so you can continue in another agent when you hit a usage limit.",
   "author": {
     "name": "Md. Jafril Alam"

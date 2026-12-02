@@ -475,3 +475,64 @@ def test_versions_are_in_sync():
     plugin = json.load(open(os.path.join(root, "plugins", "baton", ".claude-plugin", "plugin.json")))["version"]
     gem = json.load(open(os.path.join(root, "gemini-extension.json")))["version"]
     assert plugin == gem == baton.VERSION
+
+
+# --------------------------------------------------------------------------
+# 0.2.1: --exec timeout
+# --------------------------------------------------------------------------
+def _hanging_agent(tmp_path):
+    bindir = tmp_path / "hangbin"
+    bindir.mkdir()
+    import shutil
+    sleep, touch = shutil.which("sleep"), shutil.which("touch")
+    (bindir / "codex").write_text(f'#!/bin/sh\n({sleep} 60; {touch} "{tmp_path}/child_survived") &\n{sleep} 60\n')
+    (bindir / "codex").chmod(0o755)
+    gitdir = tmp_path / "gitonly2"
+    gitdir.mkdir()
+    os.symlink(subprocess.check_output(["which", "git"], text=True).strip(), gitdir / "git")
+    return f"{bindir}:{gitdir}"
+
+
+def test_exec_timeout_kills_hung_agent_and_its_children(env):
+    import time
+    claude_session(env)
+    run_cli(env, "save")
+    path = _hanging_agent(env["tmp"])
+    t0 = time.time()
+    r = run_cli(env, "resume", "--to", "codex", "--exec", "--timeout", "2", extra_env={"PATH": path})
+    assert r.returncode == 124 and "didn't finish within 2s" in r.stderr
+    assert time.time() - t0 < 30
+    r2 = subprocess.run(["pgrep", "-f", f"{env['tmp']}/child_survived"], capture_output=True, text=True)
+    assert r2.stdout.strip() == ""  # the background child was killed with the group
+
+
+def test_exec_default_timeout_is_set_and_zero_means_unlimited(env):
+    assert baton.DEFAULT_EXEC_TIMEOUT == 1800
+    assert baton._run_exec(["true"], env["proj"], 0) == 0
+    assert baton._run_exec(["sh", "-c", "exit 4"], env["proj"], 5) == 4
+
+
+def test_exec_does_not_hand_the_agent_an_open_stdin(env):
+    """Regression: `codex exec` printed "Reading additional input from stdin..." and hung when stdin was an open pipe."""
+    import shutil
+    claude_session(env)
+    run_cli(env, "save")
+    bindir = env["tmp"] / "stdinbin"
+    bindir.mkdir()
+    (bindir / "codex").write_text(f'#!/bin/sh\n{shutil.which("cat")} > /dev/null\nexit 0\n')  # blocks while stdin is open
+    (bindir / "codex").chmod(0o755)
+    gitdir = env["tmp"] / "gitonly3"
+    gitdir.mkdir()
+    os.symlink(subprocess.check_output(["which", "git"], text=True).strip(), gitdir / "git")
+    p = subprocess.Popen([sys.executable, SCRIPT, "resume", "--to", "codex", "--exec", "--timeout", "10"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         cwd=env["proj"], env={**os.environ, "PATH": f"{bindir}:{gitdir}"})
+    try:
+        p.wait(timeout=20)  # not communicate(): that would close our stdin pipe and hide the bug
+    except subprocess.TimeoutExpired:
+        p.kill()
+        pytest.fail("agent blocked on stdin")
+    finally:
+        err = p.stderr.read()
+        p.stdin.close()
+    assert p.returncode == 0, err

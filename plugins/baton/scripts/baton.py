@@ -6,7 +6,7 @@ current project, combines it with git state and your notes, and writes
 .baton/handoff.md. Any other agent can then pick the work up from that file.
 
     baton save   [--from auto|claude|codex|gemini] [--transcript PATH]
-    baton resume [--to claude|codex|gemini|auto|print] [--exec]
+    baton resume [--to claude|codex|gemini|auto|print] [--exec [--timeout SECONDS]]
     baton status
     baton doctor
     baton hook        --agent NAME   (used by agent hooks; reads hook JSON on stdin)
@@ -27,10 +27,11 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-VERSION = "0.2.0"
+VERSION = "0.2.2"
 AGENTS = ("claude", "codex", "gemini")
 RESUME_MARKER = "[baton-resume]"
 BATON_DIR = ".baton"
+DEFAULT_EXEC_TIMEOUT = 1800  # seconds; --timeout 0 disables
 BATON_COMMAND = re.compile(r"^\s*/?baton(?:[:\s]|$)", re.I)
 
 MAX_GOAL = 1500
@@ -768,6 +769,41 @@ LAUNCH = {
 }
 
 
+def _run_exec(cmd, project, timeout):
+    """Run an agent to completion. A hung agent is killed (whole process group) after `timeout` seconds."""
+    limit = timeout if timeout and timeout > 0 else None
+    try:
+        # stdin=DEVNULL: `codex exec` otherwise waits forever for extra input when stdin is an open pipe
+        proc = subprocess.Popen(cmd, cwd=project, start_new_session=True, stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        print(f"baton: couldn't start {cmd[0]}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        print(f"baton: {cmd[0]} didn't finish within {timeout}s; stopping it. "
+              f"Re-run, or raise the limit with --timeout (0 = no limit).", file=sys.stderr)
+        _kill_group(proc)
+        return 124
+    except KeyboardInterrupt:
+        _kill_group(proc)
+        return 130
+
+
+def _kill_group(proc):
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            break
+        try:
+            proc.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+
+
 LAUNCH_EXEC = {  # non-interactive: run the agent to completion and return
     "claude": lambda p: ["claude", "-p", p],
     "codex": lambda p: ["codex", "exec", p],
@@ -783,7 +819,7 @@ def pick_agent(h):
     return None
 
 
-def resume(project, to="print", run_exec=False):
+def resume(project, to="print", run_exec=False, timeout=DEFAULT_EXEC_TIMEOUT):
     h = load_previous(project)
     if not h:
         print("baton: no handoff in this project. Run `baton save` first.", file=sys.stderr)
@@ -804,11 +840,7 @@ def resume(project, to="print", run_exec=False):
         print(f"baton: `{cmd[0]}` isn't on your PATH. Start it yourself with this prompt:\n\n{prompt}", file=sys.stderr)
         return 1
     if run_exec:
-        try:
-            return subprocess.run(cmd, cwd=project).returncode
-        except OSError as exc:
-            print(f"baton: couldn't start {cmd[0]}: {exc}", file=sys.stderr)
-            return 1
+        return _run_exec(cmd, project, timeout)
     os.chdir(project)
     os.execvp(cmd[0], cmd)  # replaces this process with the agent
 
@@ -989,6 +1021,8 @@ def main(argv=None):
                    help="agent to start; auto picks the first other agent found on PATH")
     r.add_argument("--exec", dest="run_exec", action="store_true",
                    help="run the agent non-interactively (codex exec / claude -p / gemini -p) and exit when it finishes")
+    r.add_argument("--timeout", type=int, default=DEFAULT_EXEC_TIMEOUT, metavar="SECONDS",
+                   help=f"with --exec: stop the agent after this many seconds (default {DEFAULT_EXEC_TIMEOUT}, 0 = no limit)")
     r.add_argument("--project")
 
     dr = sub.add_parser("doctor", help="check hooks, agent CLIs and session logs for this project")
@@ -1012,7 +1046,7 @@ def main(argv=None):
     if args.cmd == "save":
         return 0 if save(project, args.agent, args.transcript) else 1
     if args.cmd == "resume":
-        return resume(project, args.to, args.run_exec)
+        return resume(project, args.to, args.run_exec, args.timeout)
     if args.cmd == "doctor":
         return doctor(project)
     if args.cmd == "status":
