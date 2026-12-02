@@ -384,14 +384,18 @@ def _fake_agents(tmp_path, names, exit_code=0):
         f = bindir / n
         f.write_text(f'#!/bin/sh\necho "{n} $@" >> "{log}"\nexit {exit_code}\n')
         f.chmod(0o755)
-    return bindir, log
+    gitdir = tmp_path / "gitonly"
+    gitdir.mkdir(exist_ok=True)
+    if not (gitdir / "git").exists():
+        os.symlink(subprocess.check_output(["which", "git"], text=True).strip(), gitdir / "git")
+    return f"{bindir}:{gitdir}", log  # isolated PATH: no real codex/gemini/claude can leak in
 
 
 def test_resume_exec_runs_noninteractive_and_returns_exit_code(env):
     claude_session(env)
     run_cli(env, "save")
-    bindir, log = _fake_agents(env["tmp"], ["codex"], exit_code=3)
-    r = run_cli(env, "resume", "--to", "codex", "--exec", extra_env={"PATH": f"{bindir}:{os.environ['PATH']}"})
+    path, log = _fake_agents(env["tmp"], ["codex"], exit_code=3)
+    r = run_cli(env, "resume", "--to", "codex", "--exec", extra_env={"PATH": path})
     assert r.returncode == 3
     call = log.read_text()
     assert call.startswith("codex exec ") and baton.RESUME_MARKER in call
@@ -400,8 +404,8 @@ def test_resume_exec_runs_noninteractive_and_returns_exit_code(env):
 def test_resume_auto_skips_the_agent_that_wrote_the_handoff(env):
     claude_session(env)
     run_cli(env, "save")
-    bindir, log = _fake_agents(env["tmp"], ["claude", "gemini"])
-    r = run_cli(env, "resume", "--to", "auto", "--exec", extra_env={"PATH": f"{bindir}:{os.environ['PATH']}"})
+    path, log = _fake_agents(env["tmp"], ["claude", "gemini"])
+    r = run_cli(env, "resume", "--to", "auto", "--exec", extra_env={"PATH": path})
     assert r.returncode == 0 and "Gemini CLI" in r.stderr
     assert log.read_text().startswith("gemini -p ")
 
