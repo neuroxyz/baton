@@ -43,7 +43,7 @@ Needs `python3` 3.8+ (standard library only) and git.
 **1. The `baton` command (+ Codex skill and hooks)**
 
 ```bash
-git clone https://github.com/1707073Jafril/baton && cd baton
+git clone https://github.com/neuroxyz/baton && cd baton
 ./install.sh                # or ./install.sh --no-codex
 ```
 
@@ -52,14 +52,14 @@ This links `baton` into `~/.local/bin`, installs the Codex skill to `~/.agents/s
 **2. Claude Code plugin**
 
 ```
-/plugin marketplace add 1707073Jafril/baton
+/plugin marketplace add neuroxyz/baton
 /plugin install baton@baton-marketplace
 ```
 
 **3. Gemini CLI extension**
 
 ```bash
-gemini extensions install https://github.com/1707073Jafril/baton
+gemini extensions install https://github.com/neuroxyz/baton
 ```
 
 ## Usage

@@ -54,5 +54,5 @@ PY
 echo "  Codex asks you to trust new hooks: open /hooks in Codex once to review and trust them."
 echo
 echo "Next:"
-echo "  Claude Code:  /plugin marketplace add 1707073Jafril/baton  then  /plugin install baton@baton-marketplace"
-echo "  Gemini CLI:   gemini extensions install https://github.com/1707073Jafril/baton   (or: gemini extensions link $REPO)"
+echo "  Claude Code:  /plugin marketplace add neuroxyz/baton  then  /plugin install baton@baton-marketplace"
+echo "  Gemini CLI:   gemini extensions install https://github.com/neuroxyz/baton   (or: gemini extensions link $REPO)"
